@@ -455,3 +455,183 @@ axes[0].set_ylabel(f"PC2 ({pc_var[1]:.1f}% of variance)")
 plt.tight_layout()
 plt.show()
 ```
+
+## Supervised learning
+
+### Predictors and response
+
+```{python}
+from sklearn.model_selection import train_test_split, StratifiedKFold
+
+# 11 chemistry columns + is_white; quality and type are left out
+feature_cols = chem_cols + ["is_white"]
+X = wine_t[feature_cols]
+y = wine_t["good"]
+print("X shape:", X.shape)
+print("Columns:", list(X.columns))
+```
+
+### Train/test split
+
+```{python}
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, stratify=y, random_state=432)
+# The test set is not used again until the final model evaluation (Day 6).
+
+split_table = pd.DataFrame([
+    {"set": name, "n rows": len(Xs), "% good": round(ys.mean() * 100, 2),
+     "n red": int((Xs["is_white"] == 0).sum()), "n white": int(Xs["is_white"].sum())}
+    for name, Xs, ys in [("train", X_train, y_train), ("test", X_test, y_test)]
+])
+print(split_table.to_string(index=False))
+```
+
+### Shared CV folds
+
+```{python}
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=432)
+cv_folds = list(cv.split(X_train, y_train))  # every model passes cv=cv_folds
+
+fold_table = pd.DataFrame([
+    {"fold": i + 1, "n train": len(tr), "n validation": len(va),
+     "% good in validation": round(y_train.iloc[va].mean() * 100, 2)}
+    for i, (tr, va) in enumerate(cv_folds)
+])
+print(fold_table.to_string(index=False))
+```
+
+### Save the split
+
+```{python}
+# Row index refers to wine_t; "test" or the validation fold (1-5) of each training row
+split_folds = pd.Series("test", index=wine_t.index, name="set_fold")
+for i, (_, va) in enumerate(cv_folds):
+    split_folds.loc[X_train.index[va]] = str(i + 1)
+split_folds = split_folds.rename_axis("row").to_frame()
+
+split_folds.to_csv("data/split_folds.csv")
+print(split_folds["set_fold"].value_counts().sort_index().to_string())
+```
+
+### Results holder
+
+```{python}
+cv_results = []  # each model appends: model, best params, mean CV AUC, SD of CV AUC
+
+def add_cv_result(name, grid_search):
+    """Append the best candidate of a fitted GridSearchCV (scoring="roc_auc")."""
+    i = grid_search.best_index_
+    res = grid_search.cv_results_
+    cv_results.append({
+        "model": name,
+        "best params": grid_search.best_params_,
+        "mean CV AUC": res["mean_test_score"][i],
+        "SD CV AUC": res["std_test_score"][i],
+    })
+```
+
+### Lasso logistic regression
+
+```{python}
+from sklearn.pipeline import Pipeline
+from sklearn.linear_model import LogisticRegression
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.model_selection import GridSearchCV
+
+# l1_ratio=1 is the current (sklearn >= 1.8) way to request a pure L1 penalty
+lasso_pipe = Pipeline([
+    ("scale", StandardScaler()),
+    ("logit", LogisticRegression(l1_ratio=1, solver="saga", max_iter=10000,
+                                 random_state=432)),
+])
+lasso_grid = {"logit__C": np.logspace(-3, 2, 20)}
+lasso_gs = GridSearchCV(lasso_pipe, lasso_grid, cv=cv_folds, scoring="roc_auc",
+                        n_jobs=-1).fit(X_train, y_train)
+
+i = lasso_gs.best_index_
+print(f"Best C: {lasso_gs.best_params_['logit__C']:.3f}")
+print(f"Mean CV AUC: {lasso_gs.cv_results_['mean_test_score'][i]:.3f} "
+      f"(SD {lasso_gs.cv_results_['std_test_score'][i]:.3f})")
+```
+
+```{python}
+Cs = lasso_grid["logit__C"]
+mean_auc = lasso_gs.cv_results_["mean_test_score"]
+sd_auc = lasso_gs.cv_results_["std_test_score"]
+best_C = lasso_gs.best_params_["logit__C"]
+
+fig, ax = plt.subplots(figsize=(7, 4))
+ax.errorbar(Cs, mean_auc, yerr=sd_auc, marker="o", markersize=4, capsize=3,
+            color="#257de0", ecolor=INK_2, elinewidth=0.8)
+ax.axvline(best_C, color="#f47230", linestyle="--", linewidth=1.2,
+           label=f"Best C = {best_C:.3f}")
+ax.set_xscale("log")
+ax.set_xlabel("C (inverse penalty strength, log scale)")
+ax.set_ylabel("Mean CV AUC (± 1 SD)")
+ax.set_title("Lasso logistic regression: CV AUC vs C", loc="left")
+ax.legend(frameon=False)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+lasso_coef = pd.Series(lasso_gs.best_estimator_.named_steps["logit"].coef_[0],
+                       index=feature_cols, name="coefficient")
+lasso_coef = lasso_coef.reindex(lasso_coef.abs().sort_values(ascending=False).index)
+print("Lasso coefficients (standardized scale):")
+print(lasso_coef.round(3).to_string())
+print(f"\nCoefficients exactly zero: {(lasso_coef == 0).sum()} of {len(lasso_coef)}")
+
+add_cv_result("Lasso logistic", lasso_gs)
+```
+
+### KNN
+
+```{python}
+knn_pipe = Pipeline([
+    ("scale", StandardScaler()),
+    ("knn", KNeighborsClassifier()),
+])
+knn_grid = {"knn__n_neighbors": [5, 11, 21, 31, 51, 75, 101, 151],
+            "knn__weights": ["uniform", "distance"]}
+knn_gs = GridSearchCV(knn_pipe, knn_grid, cv=cv_folds, scoring="roc_auc",
+                      n_jobs=-1).fit(X_train, y_train)
+
+i = knn_gs.best_index_
+print("Best params:", knn_gs.best_params_)
+print(f"Mean CV AUC: {knn_gs.cv_results_['mean_test_score'][i]:.3f} "
+      f"(SD {knn_gs.cv_results_['std_test_score'][i]:.3f})")
+```
+
+```{python}
+knn_res = pd.DataFrame(knn_gs.cv_results_)
+WEIGHT_COLORS = {"uniform": "#257de0", "distance": "#f47230"}
+
+fig, ax = plt.subplots(figsize=(7, 4))
+for w in ["uniform", "distance"]:
+    r = knn_res[knn_res["param_knn__weights"] == w]
+    ax.plot(r["param_knn__n_neighbors"].astype(int), r["mean_test_score"],
+            marker="o", markersize=4, color=WEIGHT_COLORS[w], label=f"{w} weights")
+best_k = knn_gs.best_params_["knn__n_neighbors"]
+ax.scatter([best_k], [knn_gs.best_score_], s=120, facecolors="none",
+           edgecolors=INK, linewidths=1.5, zorder=3,
+           label=f"Best: k = {best_k}, {knn_gs.best_params_['knn__weights']}")
+ax.set_xlabel("Number of neighbors (k)")
+ax.set_ylabel("Mean CV AUC")
+ax.set_title("KNN: CV AUC vs number of neighbors", loc="left")
+ax.legend(frameon=False)
+plt.tight_layout()
+plt.show()
+
+add_cv_result("KNN", knn_gs)
+```
+
+### CV results so far
+
+```{python}
+cv_table = pd.DataFrame(cv_results)
+cv_table["best params"] = cv_table["best params"].apply(
+    lambda d: ", ".join(f"{k.split('__')[-1]}={round(v, 3) if isinstance(v, float) else v}"
+                        for k, v in d.items()))
+print(cv_table.round(3).to_string(index=False))
+```
