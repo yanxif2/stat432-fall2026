@@ -226,3 +226,232 @@ print("is_white counts:", wine_t["is_white"].value_counts().sort_index().to_dict
 ```
 
 *Table: Skewness of the six log-transformed predictors before and after the transform (no standardization yet; scaling will happen inside cross-validation).*
+
+## Unsupervised learning
+
+### Standardize
+
+```{python}
+from sklearn.preprocessing import StandardScaler
+from sklearn.decomposition import PCA
+from sklearn.cluster import KMeans
+from sklearn.metrics import silhouette_score
+from scipy.cluster.hierarchy import linkage, dendrogram, fcluster
+
+chem_cols = ["fixed acidity", "volatile acidity", "citric acid", "residual sugar",
+             "chlorides", "free sulfur dioxide", "total sulfur dioxide", "density",
+             "pH", "sulphates", "alcohol"]
+
+# No train/test split here, so scaling on all rows is fine
+X_std = StandardScaler().fit_transform(wine_t[chem_cols])
+print("X_std shape:", X_std.shape)
+```
+
+### PCA
+
+```{python}
+pca = PCA(random_state=432).fit(X_std)
+scores = pca.transform(X_std)
+
+pca_table = pd.DataFrame({
+    "component": [f"PC{i + 1}" for i in range(pca.n_components_)],
+    "variance explained": pca.explained_variance_ratio_.round(3),
+    "cumulative variance": np.cumsum(pca.explained_variance_ratio_).round(3),
+})
+print(pca_table.to_string(index=False))
+```
+
+```{python}
+fig, ax = plt.subplots(figsize=(7, 3.8))
+comp = np.arange(1, pca.n_components_ + 1)
+ax.plot(comp, pca.explained_variance_ratio_, marker="o", color="#257de0")
+ax.set_xticks(comp)
+ax.set_xlabel("Principal component")
+ax.set_ylabel("Share of variance explained")
+ax.set_title("Scree plot", loc="left")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+loadings = pd.DataFrame(pca.components_[:3].T, index=chem_cols,
+                        columns=["PC1", "PC2", "PC3"]).round(2)
+print(loadings.to_string())
+```
+
+```{python}
+pc_var = pca.explained_variance_ratio_ * 100
+fig, axes = plt.subplots(1, 2, figsize=(11, 4.6), sharex=True, sharey=True)
+for t in ["white", "red"]:
+    m = (wine_t["type"] == t).to_numpy()
+    axes[0].scatter(scores[m, 0], scores[m, 1], s=4, alpha=0.3,
+                    color=TYPE_COLORS[t], label=f"{t.capitalize()} wine")
+for g, name in [(0, "Not good (quality ≤ 6)"), (1, "Good (quality ≥ 7)")]:
+    m = (wine_t["good"] == g).to_numpy()
+    axes[1].scatter(scores[m, 0], scores[m, 1], s=4, alpha=0.3,
+                    color=GOOD_COLORS[g], label=name)
+axes[0].set_title("Colored by wine type", loc="left")
+axes[1].set_title("Colored by quality group", loc="left")
+for ax in axes:
+    ax.set_xlabel(f"PC1 ({pc_var[0]:.1f}% of variance)")
+    ax.legend(frameon=False, markerscale=3)
+axes[0].set_ylabel(f"PC2 ({pc_var[1]:.1f}% of variance)")
+plt.tight_layout()
+plt.show()
+```
+
+### K-means: choosing k
+
+```{python}
+ks = range(2, 11)
+km_rows = []
+for k in ks:
+    km = KMeans(n_clusters=k, n_init=20, random_state=432).fit(X_std)
+    km_rows.append({"k": k, "inertia": round(km.inertia_, 3),
+                    "silhouette": round(silhouette_score(X_std, km.labels_), 3)})
+km_table = pd.DataFrame(km_rows)
+print(km_table.to_string(index=False))
+```
+
+```{python}
+fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+axes[0].plot(km_table["k"], km_table["inertia"], marker="o", color="#257de0")
+axes[0].set_ylabel("Inertia (within-cluster sum of squares)")
+axes[0].set_title("Elbow plot", loc="left")
+axes[1].plot(km_table["k"], km_table["silhouette"], marker="o", color="#257de0")
+axes[1].set_ylabel("Average silhouette")
+axes[1].set_title("Silhouette vs number of clusters", loc="left")
+for ax in axes:
+    ax.set_xticks(list(ks))
+    ax.set_xlabel("Number of clusters (k)")
+plt.tight_layout()
+plt.show()
+```
+
+### Hierarchical (Ward): choosing k
+
+```{python}
+Z = linkage(X_std, method="ward")
+
+fig, ax = plt.subplots(figsize=(10, 4.2))
+dendrogram(Z, truncate_mode="lastp", p=30, color_threshold=0,
+           above_threshold_color="#257de0", leaf_rotation=90,
+           leaf_font_size=8, ax=ax)
+ax.set_xlabel("Cluster (number of wines in parentheses)")
+ax.set_ylabel("Ward merge distance")
+ax.set_title("Ward dendrogram, last 30 merges", loc="left")
+ax.grid(axis="x", visible=False)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+hc_rows = []
+for k in ks:
+    cut = fcluster(Z, t=k, criterion="maxclust")
+    hc_rows.append({"k": k, "silhouette": round(silhouette_score(X_std, cut), 3)})
+hc_table = pd.DataFrame(hc_rows)
+print(hc_table.to_string(index=False))
+```
+
+### Final clusters
+
+```{python}
+from sklearn.metrics import adjusted_rand_score
+
+km2 = KMeans(n_clusters=2, n_init=20, random_state=432).fit(X_std)
+km3 = KMeans(n_clusters=3, n_init=20, random_state=432).fit(X_std)
+ward2_labels = fcluster(Z, t=2, criterion="maxclust")
+ward2_labels = 3 - ward2_labels  # match km2: 1 = mostly white, 2 = mostly red
+
+# Number all clusters from 1 (fcluster already does; KMeans starts at 0)
+wine_c = wine.copy()
+wine_c["km2"] = km2.labels_ + 1
+wine_c["ward2"] = ward2_labels
+wine_c["km3"] = km3.labels_ + 1
+
+cluster_cols = ["km2", "ward2", "km3"]
+for c in cluster_cols:
+    print(f"{c} cluster sizes:")
+    print(wine_c[c].value_counts().sort_index().rename("n").to_string(), "\n")
+```
+
+### Clusters vs wine type
+
+```{python}
+for c in cluster_cols:
+    counts = pd.crosstab(wine_c[c], wine_c["type"])
+    pct = (pd.crosstab(wine_c[c], wine_c["type"], normalize="index") * 100).round(1)
+    pct.columns = [f"% {t}" for t in pct.columns]
+    print(f"{c} vs type:")
+    print(pd.concat([counts, pct], axis=1).to_string(), "\n")
+
+ari_type = pd.DataFrame({
+    "clustering": cluster_cols,
+    "ARI vs type": [round(adjusted_rand_score(wine_c["type"], wine_c[c]), 3)
+                    for c in cluster_cols],
+})
+print(ari_type.to_string(index=False))
+```
+
+### Agreement between k-means and Ward (k = 2)
+
+```{python}
+print(pd.crosstab(wine_c["km2"], wine_c["ward2"]).to_string())
+print(f"\nARI (km2 vs ward2): {adjusted_rand_score(wine_c['km2'], wine_c['ward2']):.3f}")
+```
+
+### Clusters vs quality
+
+```{python}
+print(f"Overall % good: {wine_c['good'].mean() * 100:.2f}%\n")
+for c in cluster_cols:
+    qual = wine_c.groupby(c).agg(n=("good", "size"),
+                                 pct_good=("good", "mean"),
+                                 mean_quality=("quality", "mean"))
+    qual["pct_good"] = (qual["pct_good"] * 100).round(2)
+    qual["mean_quality"] = qual["mean_quality"].round(2)
+    qual = qual.rename(columns={"pct_good": "% good", "mean_quality": "mean quality"})
+    print(f"{c}:")
+    print(qual.to_string(), "\n")
+```
+
+```{python}
+km3_type_good = (wine_c.pivot_table(index="km3", columns="type", values="good",
+                                    aggfunc="mean") * 100).round(2)
+km3_type_n = pd.crosstab(wine_c["km3"], wine_c["type"])
+print("km3: % good by cluster and type")
+print(km3_type_good.to_string())
+print("\nkm3: n by cluster and type")
+print(km3_type_n.to_string())
+```
+
+### Cluster profiles (raw units)
+
+```{python}
+for c in ["km2", "km3"]:
+    prof = wine_c.groupby(c)[chem_cols].mean().T.round(3)
+    prof.columns = [f"cluster {k}" for k in prof.columns]
+    print(f"{c}: mean of each chemistry variable (untransformed)")
+    print(prof.to_string(), "\n")
+```
+
+### Clusters on the first two principal components
+
+```{python}
+CLUSTER_COLORS = {1: "#257de0", 2: "#f47230", 3: "#3a9e5c"}
+titles = {"km2": "K-means, k = 2", "ward2": "Ward, k = 2", "km3": "K-means, k = 3"}
+
+fig, axes = plt.subplots(1, 3, figsize=(14, 4.6), sharex=True, sharey=True)
+for ax, c in zip(axes, cluster_cols):
+    for k in sorted(wine_c[c].unique()):
+        m = (wine_c[c] == k).to_numpy()
+        ax.scatter(scores[m, 0], scores[m, 1], s=4, alpha=0.3,
+                   color=CLUSTER_COLORS[k], label=f"Cluster {k}")
+    ax.set_title(titles[c], loc="left")
+    ax.set_xlabel(f"PC1 ({pc_var[0]:.1f}% of variance)")
+    ax.legend(frameon=False, markerscale=3)
+axes[0].set_ylabel(f"PC2 ({pc_var[1]:.1f}% of variance)")
+plt.tight_layout()
+plt.show()
+```
